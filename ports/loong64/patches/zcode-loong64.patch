@@ -1,0 +1,954 @@
+--- a/mise.toml
++++ b/mise.toml
+@@ -4,7 +4,7 @@
+ 
+ [env]
+ COREPACK_ENABLE_PROJECT_SPEC = "0"
+-ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
++ELECTRON_MIRROR = "https://github.com/darkyzhou/electron-loong64/releases/download/"
+ 
+ [tasks.install]
+ description = "Install root workspace dependencies with the pinned pnpm."
+--- a/.npmrc
++++ b/.npmrc
+@@ -1,2 +1,2 @@
+ node-linker=hoisted
+-registry=https://registry.npmjs.org
+\ 文件末尾没有换行符
++registry=https://registry.npmmirror.com
+\ 文件末尾没有换行符
+--- a/package.json
++++ b/package.json
+@@ -138,6 +138,9 @@
+   "pnpm": {
+     "overrides": {
+       "@electron/rebuild>node-abi": "4.37.0",
++      "electron-builder": "npm:@loongdotjs/electron-builder@26.15.6",
++      "app-builder-lib": "npm:@loongdotjs/app-builder-lib@26.15.6",
++      "builder-util": "npm:@loongdotjs/builder-util@26.15.6",
+       "electron-to-chromium": "1.5.452",
+       "react": "19.2.7",
+       "react-dom": "19.2.7"
+--- a/packages/desktop/electron-builder.config.js
++++ b/packages/desktop/electron-builder.config.js
+@@ -671,6 +671,10 @@
+   ...(targetPlatform.os === "win32"
+     ? { electronFuses: { enableNodeCliInspectArguments: false } }
+     : {}),
++  // loong64: electron-builder 的 @electron/get 走官方 CDN 拉 electron zip（本机实测会
++  // 静默挂起数分钟）。ZCODE_ELECTRON_DIST 指向本地 zip 时走 electronDist 快路径，
++  // 直接解压、完全跳过下载（ElectronFramework.js selectElectron 分支）。
++  ...(process.env.ZCODE_ELECTRON_DIST ? { electronDist: process.env.ZCODE_ELECTRON_DIST } : {}),
+   electronDownload: {
+     // ELECTRON_MIRROR 是 @electron/get 的全局环境变量，会覆盖 dmg-builder 等
+     // generic artifact 自己传入的 mirrorOptions，导致 builder 辅助包被错误拼到 Electron runtime 镜像目录。
+@@ -984,7 +988,10 @@
+   ],
+   // pnpm 依赖图不完整时禁止仅记录警告并继续生成安装包；afterPack 只能补齐可解析依赖，
+   // collector 已确认缺失的生产依赖必须在打包阶段停止。
+-  allowMissingDependencies: false,
++  // loong64: @loongdotjs/electron-builder 是 26.15.6，其 app-builder-lib scheme.json
++  // 没有上游 26.17.0 新增的 allowMissingDependencies 字段，带上去会直接 schema 校验失败。
++  // 26.15.6 默认行为就是"缺依赖即失败"，去掉该显式声明语义不变；
++  // 待龙芯分支跟进 26.17+ 后恢复此行。
+   // postinstall 会先优先复用 node-pty 自带的 Windows 预编译产物，其他平台再按需 electron-rebuild。
+   // 打包阶段统一复用安装时准备好的原生文件，避免 electron-builder 再触发一轮不受控的本地编译。
+   npmRebuild: false,
+@@ -1061,7 +1068,11 @@
+       : {}),
+   },
+   linux: {
+-    target: ["AppImage", "deb", "rpm", "pacman"],
++    // loong64: AppImage/deb/rpm/pacman 的打包工具链（appimage 需 x86_64 运行时、
++    // fpm 需从 GitHub 下载二进制）在龙芯上既下不动也跑不了；--dir 产出的 unpacked
++    // 目录是 electron-builder 在龙芯上的交付形态，deb / pacman 安装包已由移植层的
++    // scripts/10-package-linux.mjs 用本机 dpkg-deb + bsdtar/zstd 从该目录另行构造。
++    target: targetPlatform.key === "linux-loong64" ? ["dir"] : ["AppImage", "deb", "rpm", "pacman"],
+     artifactName: buildDesktopArtifactName("linux"),
+     // desktop 包名是 scoped package（@zcode/desktop），electron-builder 默认会把
+     // Linux executable/Icon 推成 @zcodedesktop。部分桌面环境无法按这个 icon name 命中
+--- a/packages/desktop/package.json
++++ b/packages/desktop/package.json
+@@ -126,7 +126,7 @@
+     "@wdio/mocha-framework": "^9.27.0",
+     "@wdio/spec-reporter": "^9.27.0",
+     "dotenv": "^17.4.2",
+-    "electron": "44.7.0",
++    "electron": "43.7.7",
+     "electron-builder": "26.17.0",
+     "electron-to-chromium": "1.5.452",
+     "esbuild": "^0.25.0",
+--- a/packages/desktop/scripts/bundle.mjs
++++ b/packages/desktop/scripts/bundle.mjs
+@@ -40,8 +40,8 @@
+   resolve(workspaceRoot, "node_modules", ".pnpm", "node_modules"),
+ ];
+ const pnpmCommand = "pnpm";
+-const DEFAULT_TARGET_OS = "mac";
+-const DEFAULT_TARGET_ARCH = "arm64";
++const DEFAULT_TARGET_OS = "linux";
++const DEFAULT_TARGET_ARCH = "loong64";
+ const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
+ const desktopDistRoot = resolve(desktopRoot, desktopDistDir);
+ const desktopProductIdentity = resolveDesktopProductIdentity(process.env);
+@@ -63,6 +63,8 @@
+   ["x86_64", "x64"],
+   ["arm64", "arm64"],
+   ["aarch64", "arm64"],
++  ["loong64", "loong64"],
++  ["loongarch64", "loong64"],
+ ]);
+ 
+ const osBuilderFlagMap = {
+@@ -74,6 +76,7 @@
+ const archBuilderFlagMap = {
+   x64: "--x64",
+   arm64: "--arm64",
++  loong64: "--loong64",
+ };
+ 
+ const artifactExtensionsByOs = {
+@@ -84,6 +87,7 @@
+ const artifactArchHintsByArch = {
+   x64: ["x64", "x86_64", "amd64"],
+   arm64: ["arm64", "aarch64"],
++  loong64: ["loong64", "loongarch64"],
+ };
+ const commandStdoutMaxBuffer = 64 * 1024 * 1024;
+ const requiredRuntimeModules = [
+@@ -127,7 +131,7 @@
+ const electronBuilderRetryCount = 3;
+ const electronBuilderRetryDelayMs = 5_000;
+ const electronBuilderHeartbeatIntervalMs = 30_000;
+-export const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
++export const DEFAULT_ELECTRON_MIRROR = "https://github.com/darkyzhou/electron-loong64/releases/download/";
+ export const NPMMIRROR_ELECTRON_BUILDER_BINARIES_MIRROR =
+   "https://registry.npmmirror.com/-/binary/electron-builder-binaries/";
+ export const OFFICIAL_ELECTRON_BUILDER_BINARIES_MIRROR =
+@@ -669,7 +673,12 @@
+     return resolve(
+       desktopRoot,
+       desktopDistDir,
+-      arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked",
++      // loong64 输出目录是 linux-loong64-unpacked（electron-builder 按 arch 命名）。
++      arch === "loong64"
++        ? "linux-loong64-unpacked"
++        : arch === "arm64"
++          ? "linux-arm64-unpacked"
++          : "linux-unpacked",
+       "resources",
+       "app.asar",
+     );
+@@ -785,6 +794,11 @@
+     verifyPackagedRuntimeDependencies(os, arch),
+   );
+ 
++  // loong64 产物形态是 --dir（unpacked 目录），没有可审计的单文件安装包。
++  if (arch === "loong64") {
++    console.log("[bundle] loong64 为 --dir 产物形态，跳过安装包体积审计");
++    return;
++  }
+   const artifactPath = findBuiltArtifact(os, arch);
+   runTimedSync("bundle:audit-bundle-size", () =>
+     run(process.execPath, [
+--- a/packages/desktop/scripts/desktop-native-package-policy.mjs
++++ b/packages/desktop/scripts/desktop-native-package-policy.mjs
+@@ -3,6 +3,7 @@
+   "darwin-arm64",
+   "darwin-x64",
+   "linux-arm64",
++  "linux-loong64",
+   "linux-x64",
+   "win32-arm64",
+   "win32-x64",
+@@ -37,6 +38,9 @@
+   "darwin-arm64": ["sharp-darwin-arm64", "sharp-libvips-darwin-arm64"],
+   "linux-x64": ["sharp-linux-x64", "sharp-libvips-linux-x64"],
+   "linux-arm64": ["sharp-linux-arm64", "sharp-libvips-linux-arm64"],
++  // loong64: 上游无 sharp 预编译包，全部变体排除（fail-closed）；
++  // 等 @img-loong64/sharp-linux-loong64 落地后在此登记对应变体名。
++  "linux-loong64": [],
+ };
+ 
+ function assertSupportedTargetPlatformKey(targetPlatformKey) {
+--- a/packages/desktop/scripts/ensure-electron-runtime.mjs
++++ b/packages/desktop/scripts/ensure-electron-runtime.mjs
+@@ -19,6 +19,17 @@
+ }
+ 
+ function installRuntime(packageRoot) {
++  // loong64: 官方与 npmmirror 均无 linux-loong64 的 Electron zip，install.js 会直连
++  // GitHub 下载 139MB 并在弱网下 terminated（postinstall exit 1）。移植层已用
++  // 00-fetch-runtime.sh 下载并校验过同版本 dist，ELECTRON_OVERRIDE_DIST_PATH 指向它；
++  // 直接硬链/复制到 electron 包期望的 dist 并写 path.txt，让 installedBinary 命中，零下载。
++  const { cpSync, writeFileSync: writeTxt } = require("node:fs");
++  const override = process.env.ELECTRON_OVERRIDE_DIST_PATH?.trim();
++  if (override && require("node:fs").existsSync(join(override, "electron"))) {
++    cpSync(override, join(packageRoot, "dist"), { recursive: true, force: true });
++    writeTxt(join(packageRoot, "path.txt"), "electron\n");
++    return Promise.resolve();
++  }
+   return new Promise((resolve, reject) => {
+     // 新安装入口未配置镜像时会直连 GitHub；仅给安装子进程补既有镜像，避免影响 builder 辅助包下载。
+     const env = {
+--- a/packages/desktop/scripts/target-platform.d.mts
++++ b/packages/desktop/scripts/target-platform.d.mts
+@@ -1,5 +1,5 @@
+ export type TargetPlatformOs = "darwin" | "win32" | "linux";
+-export type TargetPlatformArch = "x64" | "arm64";
++export type TargetPlatformArch = "x64" | "arm64" | "loong64";
+ 
+ export interface TargetPlatform {
+   os: TargetPlatformOs;
+--- a/packages/desktop/scripts/target-platform.mjs
++++ b/packages/desktop/scripts/target-platform.mjs
+@@ -29,6 +29,9 @@
+     case "arm64":
+     case "aarch64":
+       return "arm64";
++    case "loong64":
++    case "loongarch64":
++      return "loong64";
+     default:
+       throw new Error(`Unsupported target arch: ${rawArch}`);
+   }
+--- a/packages/desktop/src/main/index.ts
++++ b/packages/desktop/src/main/index.ts
+@@ -375,6 +375,15 @@
+   app.commandLine.appendSwitch("remote-debugging-port", "9229");
+ }
+ 
++// loong64：最后一个窗口关闭后 Chromium 仍会尝试重启 GPU 进程，而该平台上的重启必然失败
++// （gpu_process_host: GPU process launch failed error_code=1002），连续失败达到上限后
++// gpu_data_manager 走 FATAL 路径直接 abort —— 在 LoongArch 上表现为 SIGILL、退出码 132，
++// 即"应用能正常用，但每次退出都被记一次崩溃"。放开崩溃上限后重启失败只记日志，退出干净。
++// 仅对 loong64 生效，其他平台行为保持不变。
++if (process.arch === "loong64") {
++  app.commandLine.appendSwitch("disable-gpu-process-crash-limit");
++}
++
+ app.setName(runtimeApplicationName);
+ if (runtimeHomePath) {
+   app.setPath("home", runtimeHomePath);
+--- a/packages/desktop/src/main/pluginSandbox/host.ts
++++ b/packages/desktop/src/main/pluginSandbox/host.ts
+@@ -4,10 +4,10 @@
+ import {
+   BrowserWindow,
+   clipboard,
+-  ClipboardItem,
+   MessageChannelMain,
+   app,
+   dialog,
++  nativeImage,
+   session as electronSession,
+   webContents as electronWebContents,
+   ipcMain,
+@@ -27,6 +27,31 @@
+ import { sandboxCaptureSchema, scaleCaptureRect } from "./capture.js";
+ import { DesktopBrowserScreenshotActivityController } from "@desktop/main/browserView/browserScreenshotActivityController.js";
+ 
++/**
++ * Electron 44 移除了同步的 `clipboard.writeImage`，图片复制改为异步
++ * `clipboard.write([new ClipboardItem({ ... })])`。
++ *
++ * loong64 目前只有 Electron 43 的龙芯移植构建，并不导出 `ClipboardItem`；而 ESM 的具名导入
++ * 会在模块链接期校验导出表，缺失即抛 SyntaxError 并终止整个主进程。因此这里不做静态导入，
++ * 改为调用时探测：存在 ClipboardItem 就走 44 的异步写入，否则回落到 43 的同步 writeImage。
++ * 两条路径都直接调用原生剪贴板，写入失败仍会向 IPC 调用方传播。
++ */
++async function writePngToClipboard(png: Uint8Array): Promise<void> {
++  const { ClipboardItem } = (await import("electron")) as unknown as {
++    ClipboardItem?: new (items: Record<string, Blob>) => unknown;
++  };
++  if (ClipboardItem) {
++    const write = clipboard.write as unknown as (items: unknown[]) => Promise<void>;
++    await write([
++      new ClipboardItem({
++        "image/png": new Blob([Uint8Array.from(png)], { type: "image/png" }),
++      }),
++    ]);
++    return;
++  }
++  clipboard.writeImage(nativeImage.createFromBuffer(Buffer.from(png)));
++}
++
+ export interface PluginSandboxHost {
+   clearBrowserData(): Promise<void>;
+   /** host 进程经 parentPort 登记；返回句柄前完成 partition session 准备。 */
+@@ -344,12 +369,8 @@
+     // 截图期间页面可能释放或换代；旧请求不得把错误页面的图像写入剪贴板。
+     if (!isCurrent()) throw new Error("Sandbox capture is no longer available");
+     const cropped = captured.crop(scaleCaptureRect(request, captured.getSize()));
+-    // Electron 44 移除同步 writeImage；以 PNG 保留图像编码，等待原生写入后才确认复制成功。
+-    await clipboard.write([
+-      new ClipboardItem({
+-        "image/png": new Blob([Uint8Array.from(cropped.toPNG())], { type: "image/png" }),
+-      }),
+-    ]);
++    // 以 PNG 保留图像编码，等待原生写入后才确认复制成功（44 走异步 write，43 回落 writeImage）。
++    await writePngToClipboard(cropped.toPNG());
+   });
+   ipcMain.handle(
+     PlatformChannels.PluginSandboxDispose,
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -6,6 +6,9 @@
+ 
+ overrides:
+   '@electron/rebuild>node-abi': 4.37.0
++  electron-builder: npm:@loongdotjs/electron-builder@26.15.6
++  app-builder-lib: npm:@loongdotjs/app-builder-lib@26.15.6
++  builder-util: npm:@loongdotjs/builder-util@26.15.6
+   electron-to-chromium: 1.5.452
+   react: 19.2.7
+   react-dom: 19.2.7
+@@ -1045,7 +1048,7 @@
+     dependencies:
+       '@arms/rum-electron':
+         specifier: ^0.0.3
+-        version: 0.0.3(patch_hash=36855354851ea495bc47a03340b0484ff62836b739cad56904b8a69f18e2ae97)(@babel/runtime@7.29.7)(electron@44.7.0)
++        version: 0.0.3(patch_hash=36855354851ea495bc47a03340b0484ff62836b739cad56904b8a69f18e2ae97)(@babel/runtime@7.29.7)(electron@43.7.7)
+       '@babel/runtime':
+         specifier: ^7.24.5
+         version: 7.29.7
+@@ -1231,11 +1234,11 @@
+         specifier: ^17.4.2
+         version: 17.4.2
+       electron:
+-        specifier: 44.7.0
+-        version: 44.7.0
++        specifier: 43.7.7
++        version: 43.7.7
+       electron-builder:
+-        specifier: 26.17.0
+-        version: 26.17.0(electron-builder-squirrel-windows@26.17.0)
++        specifier: npm:@loongdotjs/electron-builder@26.15.6
++        version: '@loongdotjs/electron-builder@26.15.6(@loongdotjs/electron-builder-squirrel-windows@26.15.6)'
+       electron-to-chromium:
+         specifier: 1.5.452
+         version: 1.5.452
+@@ -1274,7 +1277,7 @@
+         version: 8.0.8(@types/node@25.6.0)(esbuild@0.25.12)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0)
+       wdio-electron-service:
+         specifier: ^9.2.1
+-        version: 9.2.1(patch_hash=52481dae5e76772fcb8c2a9ff42feb3d0e1478e28815a4b975c81b9287e3385f)(electron@44.7.0)(expect-webdriverio@5.6.5)(webdriverio@9.27.0(puppeteer-core@22.15.0))
++        version: 9.2.1(patch_hash=52481dae5e76772fcb8c2a9ff42feb3d0e1478e28815a4b975c81b9287e3385f)(electron@43.7.7)(expect-webdriverio@5.6.5)(webdriverio@9.27.0(puppeteer-core@22.15.0))
+       webdriverio:
+         specifier: ^9.27.0
+         version: 9.27.0(puppeteer-core@22.15.0)
+@@ -3608,6 +3611,38 @@
+     peerDependencies:
+       yjs: '>=13.5.22'
+ 
++  '@loongdotjs/7zip-bin@5.2.0':
++    resolution: {integrity: sha512-Xok1C+RxP36skqETp9JF7p4Hq18Bc0BY7Xk+uqbYV9U3NbIIIb4EdwazUbR4QMvSYaASN9ZYNjkVOB1wHwiQUA==}
++
++  '@loongdotjs/app-builder-lib@26.15.6':
++    resolution: {integrity: sha512-FWPvgPCZHxXJXp7AbAF7EM/O7BigSiaCd30e/xpH20iXAqEy+YcK5xamSd2ctU9KMKLxhPmKE4kdN2ROasy61w==}
++    engines: {node: '>=14.0.0'}
++    peerDependencies:
++      '@loongdotjs/dmg-builder': 26.15.6
++      '@loongdotjs/electron-builder-squirrel-windows': 26.15.6
++
++  '@loongdotjs/builder-util@26.15.3':
++    resolution: {integrity: sha512-68+6II96RlBGdD1FT9REbr1ttPUmzLhq55ZhptME4cNKpZuKGqDlQQhuErPSWzc5H+6WGPyciQ33wlYIt8jYQA==}
++    engines: {node: '>=14.0.0'}
++
++  '@loongdotjs/dmg-builder@26.15.6':
++    resolution: {integrity: sha512-Bp7q9yUt0R8dBZM62o0Zh+66luMuTbWCCKdLmFRl4iQuHF3WVMbaI2XtOYuJLcahcEUn9cZWrXLpLXsPfYKpDQ==}
++
++  '@loongdotjs/electron-builder-squirrel-windows@26.15.6':
++    resolution: {integrity: sha512-0aKH8YiSG6i2sDD5+bRucf0g7DDrjOpxEK74pk15gclFCuIhfCM6WTC42viCybUZW6ThAIKQQBIRJNOJLQUzYw==}
++
++  '@loongdotjs/electron-builder@26.15.6':
++    resolution: {integrity: sha512-rgnU7nYqsNItF8qX78tkIWVtXM5gA/ybLnUn5zWkJ1pU8WXvzsWFDfJOPoJtxW6EAJVimCmp30tp6aandOXAlg==}
++    engines: {node: '>=14.0.0'}
++    hasBin: true
++
++  '@loongdotjs/electron-publish@26.15.3':
++    resolution: {integrity: sha512-mZZLofdwKtu/N2OsPUqX3Ubk0NZBDnC69y1pMXSWpY/RbHUzSnjfZSVTumHOAteVK9EXU8+E8YEQU9nYKBUMZw==}
++
++  '@loongdotjs/electron-winstaller@5.4.0-1':
++    resolution: {integrity: sha512-Mre9P/XzFXhhS3s/+z1A2+zEyizoAW5iUtkdmXVFBKe1NO3i/To+Od0diAynWO6S/CiGNHHOBEswmlZnnCkwXA==}
++    engines: {node: '>=8.0.0'}
++
+   '@lydell/node-pty-darwin-arm64@1.2.0-beta.10':
+     resolution: {integrity: sha512-C+eqDyRNHRYvx7RaHj6VVCx6nCpRBPuuxhTcc3JH3GuBMoxTsYeY4GkWH2XOktrgbAq1BG8e/Y8bu/wNQreCEw==}
+     cpu: [arm64]
+@@ -5987,8 +6022,8 @@
+   '@radix-ui/rect@1.1.1':
+     resolution: {integrity: sha512-HPwpGIzkl28mWyZqG52jiqDJ12waP11Pa1lGoiyUkIEuMLBP0oeK/C89esbXrxsky5we7dfd8U58nm0SgAWpVw==}
+ 
+-  '@react-grab/cli@0.2.0':
+-    resolution: {integrity: sha512-LVfA+j5cFT0Szd958WRD8W/B8ucCtz4ViiveDKWLqAwBkZFW9VRW1ZvwOUhp/M3SmVPtjDaRkW12GvAuTArP+Q==}
++  '@react-grab/cli@0.1.37':
++    resolution: {integrity: sha512-1ln28VkVHUbd5qy+ccXG68voWc0mgZMhBnwG0umxfD+wbkXUcvRzVrLjSqao7N8hCrDqp+Pt5j9Tsqef+9yQQQ==}
+     hasBin: true
+ 
+   '@reduxjs/toolkit@2.12.0':
+@@ -7128,7 +7163,6 @@
+   '@xmldom/xmldom@0.8.12':
+     resolution: {integrity: sha512-9k/gHF6n/pAi/9tqr3m3aqkuiNosYTurLLUtc7xQ9sxB/wm7WPygCv8GYa6mS0fLJEHhqMC1ATYhz++U/lRHqg==}
+     engines: {node: '>=10.0.0'}
+-    deprecated: this version has critical issues, please update to the latest version
+ 
+   '@xstate/fsm@1.6.5':
+     resolution: {integrity: sha512-b5o1I6aLNeYlU/3CPlj/Z91ybk1gUsKT+5NAJI+2W4UjvS5KLG28K9v5UvNoFVjHV8PajVZ00RH3vnjyQO7ZAw==}
+@@ -7215,10 +7249,6 @@
+     resolution: {integrity: sha512-nHlms9BkP8ZiY79HrwCGiA2DcNaXrAaJrCM/BEqQ7MEsSKyCk+2A76xPGylIfASZSZE0SaU3T0bNSg4rBPIJAQ==}
+     hasBin: true
+ 
+-  agent-install@0.0.6:
+-    resolution: {integrity: sha512-7NRMZ/ZDz2vHevQTgJsocBFpakB1/Wx5ip19YSJuj4VOXpraWztTerViNtdSyARKZT9e2yVwUUB5JXXCE7mNrA==}
+-    hasBin: true
+-
+   ai@6.0.159:
+     resolution: {integrity: sha512-S18ozG7Dkm3Ud1tzOtAK5acczD4vygfml80RkpM9VWMFpvAFwAKSHaGYkATvPQHIE+VpD1tJY9zcTXLZ/zR5cw==}
+     engines: {node: '>=18'}
+@@ -7291,13 +7321,6 @@
+   anynum@1.0.1:
+     resolution: {integrity: sha512-N6//FLET/tXYNM/F6ABca1oH6fWB+KlTt909Le28WMDBk8oaT4vY17DCrwg2MvmuqUKt3Ni4N5dGJ/EoBgcO6A==}
+ 
+-  app-builder-lib@26.17.0:
+-    resolution: {integrity: sha512-wfL7EhujuODDW3uMSD8RPcr/MLzmT0dmpVfWV0wFUWXI0rIdaukzAJ7EFUSyHXOpxuBZqaIGlQt6VeQhtHhetw==}
+-    engines: {node: '>=14.0.0'}
+-    peerDependencies:
+-      dmg-builder: 26.17.0
+-      electron-builder-squirrel-windows: 26.17.0
+-
+   archiver-utils@2.1.0:
+     resolution: {integrity: sha512-bEL/yUb/fNNiNTuUz979Z0Yg5L+LzLxGJz8x79lYmR54fmTIb6ob/hNQgkQnIUDWIFjZVQwl9Xs356I6BAMHfw==}
+     engines: {node: '>= 6'}
+@@ -7595,10 +7618,6 @@
+     resolution: {integrity: sha512-g/kR520giAFYkSXTzcmF3kqQq7wi8F6N6SzeDgZrqTBN+VHdmgWOyTdD1yD7AATDId/yXLvuP34CxW46/BwCdw==}
+     engines: {node: '>=12.0.0'}
+ 
+-  builder-util@26.16.0:
+-    resolution: {integrity: sha512-RLyJhB7Si3YkzKR9ubQslWuXW3Vhs3CGe1i+SeixBZ0qTd1mk3XBmssvY22TlB6CS5blyko8Gu1JzpYk8UkYAg==}
+-    engines: {node: '>=14.0.0'}
+-
+   bun-ffi-structs@0.2.2:
+     resolution: {integrity: sha512-N/ZWtyN0piZlrXQT7TO0V+q952orYqkfhXRXM1Hcbb+R3QSiBH4vLnib187Mrs1H7pWIYECAmPeapGYDOMCl+w==}
+     peerDependencies:
+@@ -8441,9 +8460,6 @@
+   dir-compare@4.2.0:
+     resolution: {integrity: sha512-2xMCmOoMrdQIPHdsTawECdNPwlVFB9zGcz3kuhmBO6U3oU+UQjsue0i8ayLKpgBcm+hcXPMVSGUN9d+pvJ6+VQ==}
+ 
+-  dmg-builder@26.17.0:
+-    resolution: {integrity: sha512-EAw1f2iGkICmUvAVBOjm7v5mxJdB7/+OZSycHFhKBimiTkCXtvkCC6wBKzHo7ZQYi58C2MmwIleRbgRnROlK2Q==}
+-
+   docx-preview@0.4.0:
+     resolution: {integrity: sha512-OdKtE/uj3M4RfGarLkGjahUzRg8/kBp0Sraj1r1NAY1tp/sTpHOBqDrzVf9onMBt9vxP6SdQ6bpLCUCsFwjgcA==}
+ 
+@@ -8520,29 +8536,14 @@
+     engines: {node: '>=0.10.0'}
+     hasBin: true
+ 
+-  electron-builder-squirrel-windows@26.17.0:
+-    resolution: {integrity: sha512-uyh+D+B0m12qCRp9c/7dwBirHTh7JcvAzj5eTEbb4dXPPGAhYPx1nozzbu1fC6AdULfat6ZNqgWhipTFpb82lQ==}
+-
+-  electron-builder@26.17.0:
+-    resolution: {integrity: sha512-iYHBRiagS9sDIbZx1ZD113f5rEGQvtpvTvHf70ovHKJ8mRvxwIkWX7JCwfmVQmVS4eX735p7TZmoxHnBPwF3vA==}
+-    engines: {node: '>=14.0.0'}
+-    hasBin: true
+-
+-  electron-publish@26.16.0:
+-    resolution: {integrity: sha512-Vt3KzQIiw9BImvNOYtndg9Mjki+tl4+1sQiC/+G5j8khWaENOJFWodiB+sUl6yyHwtd37avehskdtPw7f8y/+Q==}
+-
+   electron-to-chromium@1.5.452:
+     resolution: {integrity: sha512-cVvk1YBSj6571VmV6hdJTqj94Y79xSu8cj6Y9t6ae4Y4431z8/7EJFvu3rVp90xhfuv9BpPKUmaLfTo4+FOGBg==}
+ 
+   electron-updater@6.8.10:
+     resolution: {integrity: sha512-6ZSwTUoBNtI1f9Pp8y6zCigD8LKV18Rb1+1A7sZzvKvA17o2sqSqKmm0t6uvKeF+HZqA4vsmw4qq0JSS241USQ==}
+ 
+-  electron-winstaller@5.4.0:
+-    resolution: {integrity: sha512-bO3y10YikuUwUuDUQRM4KfwNkKhnpVO7IPdbsrejwN9/AABJzzTQ4GeHwyzNSrVO+tEH3/Np255a3sVZpZDjvg==}
+-    engines: {node: '>=8.0.0'}
+-
+-  electron@44.7.0:
+-    resolution: {integrity: sha512-aUq9/zLAAFYc+a9gy6cd0C3Y/N/RmovLCD8TV8LhIzNhuND6HEgsu96jJz9cbAxvckSPv+Trf2PKEjktoZgFkw==}
++  electron@43.7.7:
++    resolution: {integrity: sha512-y0pg+KhWLAkW2Ts2njkFFNFl3KtB1FmbUp9Te9i+R2Og2v1fcI/I6MADJ7jvnzB5UKdt+U+0EUoCnVL79xMPMA==}
+     engines: {node: '>= 22.12.0'}
+     hasBin: true
+ 
+@@ -11592,8 +11593,8 @@
+     peerDependencies:
+       react: 19.2.7
+ 
+-  react-grab@0.2.0:
+-    resolution: {integrity: sha512-ohhsfXD4qN0j6cMQd56aaVJBPDF3kUdviF/Od1Eak/rEIXQ3svQ4gjkwTfuTZwTBnxHRL16p9JqdlVQO5nUHqA==}
++  react-grab@0.1.37:
++    resolution: {integrity: sha512-XVAc/qPyxsDT8Putu9UnP7iVHmAORMzvaN/3GDTOfbuLIRXWdOt7vebPOzM9RVTVUjucXv0135JI++kSVPSfYg==}
+     hasBin: true
+     peerDependencies:
+       react: 19.2.7
+@@ -13747,12 +13748,12 @@
+     dependencies:
+       '@babel/runtime': 7.29.7
+ 
+-  '@arms/rum-electron@0.0.3(patch_hash=36855354851ea495bc47a03340b0484ff62836b739cad56904b8a69f18e2ae97)(@babel/runtime@7.29.7)(electron@44.7.0)':
++  '@arms/rum-electron@0.0.3(patch_hash=36855354851ea495bc47a03340b0484ff62836b739cad56904b8a69f18e2ae97)(@babel/runtime@7.29.7)(electron@43.7.7)':
+     dependencies:
+       '@arms/rum-browser': 0.1.8(@babel/runtime@7.29.7)
+       '@arms/rum-core': 0.1.4(@babel/runtime@7.29.7)
+     optionalDependencies:
+-      electron: 44.7.0
++      electron: 43.7.7
+     transitivePeerDependencies:
+       - '@babel/runtime'
+ 
+@@ -15280,6 +15281,138 @@
+       lexical: 0.42.0
+       yjs: 13.6.30
+ 
++  '@loongdotjs/7zip-bin@5.2.0': {}
++
++  '@loongdotjs/app-builder-lib@26.15.6(@loongdotjs/dmg-builder@26.15.6)(@loongdotjs/electron-builder-squirrel-windows@26.15.6)':
++    dependencies:
++      '@electron/asar': 3.4.1
++      '@electron/fuses': 1.8.0
++      '@electron/get': 3.1.0
++      '@electron/notarize': 2.5.0
++      '@electron/osx-sign': 1.3.3
++      '@electron/rebuild': 4.2.1
++      '@electron/universal': 2.0.3
++      '@loongdotjs/7zip-bin': 5.2.0
++      '@loongdotjs/builder-util': 26.15.3
++      '@loongdotjs/dmg-builder': 26.15.6(@loongdotjs/electron-builder-squirrel-windows@26.15.6)
++      '@loongdotjs/electron-builder-squirrel-windows': 26.15.6(@loongdotjs/dmg-builder@26.15.6)
++      '@loongdotjs/electron-publish': 26.15.3
++      '@malept/flatpak-bundler': 0.4.0
++      '@noble/hashes': 2.2.0
++      '@peculiar/webcrypto': 1.7.1
++      '@types/fs-extra': 9.0.13
++      ajv: 8.18.0
++      asn1js: 3.1.0
++      async-exit-hook: 2.0.1
++      builder-util-runtime: 9.7.0
++      chromium-pickle-js: 0.2.0
++      ci-info: 4.3.1
++      debug: 4.4.3(supports-color@8.1.1)
++      dotenv: 16.6.1
++      dotenv-expand: 11.0.7
++      ejs: 3.1.10
++      fs-extra: 10.1.0
++      hosted-git-info: 4.1.0
++      isbinaryfile: 5.0.7
++      jiti: 2.7.0
++      js-yaml: 4.1.1
++      json5: 2.2.3
++      lazy-val: 1.0.5
++      minimatch: 10.2.5
++      pkijs: 3.4.3
++      plist: 3.1.0
++      proper-lockfile: 4.1.2
++      resedit: 1.7.2
++      semver: 7.7.4
++      tar: 7.5.13
++      temp-file: 3.4.0
++      tiny-async-pool: 1.3.0
++      unzipper: 0.12.5
++      which: 5.0.0
++    transitivePeerDependencies:
++      - supports-color
++
++  '@loongdotjs/builder-util@26.15.3':
++    dependencies:
++      '@types/debug': 4.1.13
++      builder-util-runtime: 9.7.0
++      chalk: 4.1.2
++      cross-spawn: 7.0.6
++      debug: 4.4.3(supports-color@8.1.1)
++      fs-extra: 10.1.0
++      http-proxy-agent: 7.0.2
++      https-proxy-agent: 7.0.6
++      js-yaml: 4.1.1
++      sanitize-filename: 1.6.4
++      source-map-support: 0.5.21
++      stat-mode: 1.0.0
++      temp-file: 3.4.0
++      tiny-async-pool: 1.3.0
++    transitivePeerDependencies:
++      - supports-color
++
++  '@loongdotjs/dmg-builder@26.15.6(@loongdotjs/electron-builder-squirrel-windows@26.15.6)':
++    dependencies:
++      '@loongdotjs/app-builder-lib': 26.15.6(@loongdotjs/dmg-builder@26.15.6)(@loongdotjs/electron-builder-squirrel-windows@26.15.6)
++      '@loongdotjs/builder-util': 26.15.3
++      fs-extra: 10.1.0
++      js-yaml: 4.1.1
++    transitivePeerDependencies:
++      - '@loongdotjs/electron-builder-squirrel-windows'
++      - supports-color
++
++  '@loongdotjs/electron-builder-squirrel-windows@26.15.6(@loongdotjs/dmg-builder@26.15.6)':
++    dependencies:
++      '@loongdotjs/app-builder-lib': 26.15.6(@loongdotjs/dmg-builder@26.15.6)(@loongdotjs/electron-builder-squirrel-windows@26.15.6)
++      '@loongdotjs/builder-util': 26.15.3
++      '@loongdotjs/electron-winstaller': 5.4.0-1
++    transitivePeerDependencies:
++      - '@loongdotjs/dmg-builder'
++      - supports-color
++
++  '@loongdotjs/electron-builder@26.15.6(@loongdotjs/electron-builder-squirrel-windows@26.15.6)':
++    dependencies:
++      '@loongdotjs/app-builder-lib': 26.15.6(@loongdotjs/dmg-builder@26.15.6)(@loongdotjs/electron-builder-squirrel-windows@26.15.6)
++      '@loongdotjs/builder-util': 26.15.3
++      '@loongdotjs/dmg-builder': 26.15.6(@loongdotjs/electron-builder-squirrel-windows@26.15.6)
++      '@loongdotjs/electron-publish': 26.15.3
++      builder-util-runtime: 9.7.0
++      chalk: 4.1.2
++      ci-info: 4.4.0
++      fs-extra: 10.1.0
++      lazy-val: 1.0.5
++      simple-update-notifier: 2.0.0
++      yargs: 17.7.2
++    transitivePeerDependencies:
++      - '@loongdotjs/electron-builder-squirrel-windows'
++      - supports-color
++
++  '@loongdotjs/electron-publish@26.15.3':
++    dependencies:
++      '@loongdotjs/builder-util': 26.15.3
++      '@types/fs-extra': 9.0.13
++      aws4: 1.13.2
++      builder-util-runtime: 9.7.0
++      chalk: 4.1.2
++      form-data: 4.0.5
++      fs-extra: 10.1.0
++      lazy-val: 1.0.5
++      mime: 2.6.0
++    transitivePeerDependencies:
++      - supports-color
++
++  '@loongdotjs/electron-winstaller@5.4.0-1':
++    dependencies:
++      '@electron/asar': 3.4.1
++      debug: 4.4.3(supports-color@8.1.1)
++      fs-extra: 7.0.1
++      lodash: 4.18.1
++      temp: 0.9.4
++    optionalDependencies:
++      '@electron/windows-sign': 1.2.2
++    transitivePeerDependencies:
++      - supports-color
++
+   '@lydell/node-pty-darwin-arm64@1.2.0-beta.10': {}
+ 
+   '@lydell/node-pty-darwin-x64@1.2.0-beta.10': {}
+@@ -15559,8 +15692,7 @@
+ 
+   '@noble/hashes@1.8.0': {}
+ 
+-  '@noble/hashes@2.2.0':
+-    optional: true
++  '@noble/hashes@2.2.0': {}
+ 
+   '@nodable/entities@3.1.0': {}
+ 
+@@ -17205,15 +17337,16 @@
+ 
+   '@radix-ui/rect@1.1.1': {}
+ 
+-  '@react-grab/cli@0.2.0':
++  '@react-grab/cli@0.1.37':
+     dependencies:
+-      agent-install: 0.0.6
+       commander: 14.0.3
+       ignore: 7.0.13
++      jsonc-parser: 3.3.1
+       ora: 9.4.1
+       package-manager-detector: 1.6.0
+       picocolors: 1.1.1
+       prompts: 2.4.2
++      smol-toml: 1.6.1
+       tinyexec: 1.2.4
+ 
+   '@reduxjs/toolkit@2.12.0(react-redux@9.3.0(@types/react@19.2.14)(react@19.2.7)(redux@5.0.1))(react@19.2.7)':
+@@ -18604,15 +18737,6 @@
+       prompts: 2.4.2
+       yaml: 2.9.0
+ 
+-  agent-install@0.0.6:
+-    dependencies:
+-      '@iarna/toml': 2.2.5
+-      commander: 14.0.3
+-      jsonc-parser: 3.3.1
+-      picocolors: 1.1.1
+-      prompts: 2.4.2
+-      yaml: 2.9.0
+-
+   ai@6.0.159(zod@4.6.5):
+     dependencies:
+       '@ai-sdk/gateway': 3.0.96(zod@4.6.5)
+@@ -18682,54 +18806,6 @@
+ 
+   anynum@1.0.1: {}
+ 
+-  app-builder-lib@26.17.0(dmg-builder@26.17.0)(electron-builder-squirrel-windows@26.17.0):
+-    dependencies:
+-      '@electron/asar': 3.4.1
+-      '@electron/fuses': 1.8.0
+-      '@electron/get': 3.1.0
+-      '@electron/notarize': 2.5.0
+-      '@electron/osx-sign': 1.3.3
+-      '@electron/rebuild': 4.2.1
+-      '@electron/universal': 2.0.3
+-      '@malept/flatpak-bundler': 0.4.0
+-      '@noble/hashes': 1.8.0
+-      '@peculiar/webcrypto': 1.7.1
+-      '@types/fs-extra': 9.0.13
+-      ajv: 8.18.0
+-      asn1js: 3.1.0
+-      async-exit-hook: 2.0.1
+-      builder-util: 26.16.0
+-      builder-util-runtime: 9.7.0
+-      chromium-pickle-js: 0.2.0
+-      ci-info: 4.3.1
+-      debug: 4.4.3(supports-color@8.1.1)
+-      dmg-builder: 26.17.0(electron-builder-squirrel-windows@26.17.0)
+-      dotenv: 16.6.1
+-      dotenv-expand: 11.0.7
+-      ejs: 3.1.10
+-      electron-builder-squirrel-windows: 26.17.0(dmg-builder@26.17.0)
+-      electron-publish: 26.16.0
+-      fs-extra: 10.1.0
+-      hosted-git-info: 4.1.0
+-      isbinaryfile: 5.0.7
+-      jiti: 2.7.0
+-      js-yaml: 4.1.1
+-      json5: 2.2.3
+-      lazy-val: 1.0.5
+-      minimatch: 10.2.5
+-      pkijs: 3.4.3
+-      plist: 3.1.0
+-      proper-lockfile: 4.1.2
+-      resedit: 1.7.2
+-      semver: 7.7.4
+-      tar: 7.5.13
+-      temp-file: 3.4.0
+-      tiny-async-pool: 1.3.0
+-      unzipper: 0.12.5
+-      which: 5.0.0
+-    transitivePeerDependencies:
+-      - supports-color
+-
+   archiver-utils@2.1.0:
+     dependencies:
+       glob: 7.2.3
+@@ -19048,25 +19124,6 @@
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  builder-util@26.16.0:
+-    dependencies:
+-      '@types/debug': 4.1.13
+-      builder-util-runtime: 9.7.0
+-      chalk: 4.1.2
+-      cross-spawn: 7.0.6
+-      debug: 4.4.3(supports-color@8.1.1)
+-      fs-extra: 10.1.0
+-      http-proxy-agent: 7.0.2
+-      https-proxy-agent: 7.0.6
+-      js-yaml: 4.1.1
+-      sanitize-filename: 1.6.4
+-      source-map-support: 0.5.21
+-      stat-mode: 1.0.0
+-      temp-file: 3.4.0
+-      tiny-async-pool: 1.3.0
+-    transitivePeerDependencies:
+-      - supports-color
+-
+   bun-ffi-structs@0.2.2(typescript@6.0.2):
+     dependencies:
+       typescript: 6.0.2
+@@ -19942,16 +19999,6 @@
+       minimatch: 3.1.5
+       p-limit: 3.1.0
+ 
+-  dmg-builder@26.17.0(electron-builder-squirrel-windows@26.17.0):
+-    dependencies:
+-      app-builder-lib: 26.17.0(dmg-builder@26.17.0)(electron-builder-squirrel-windows@26.17.0)
+-      builder-util: 26.16.0
+-      fs-extra: 10.1.0
+-      js-yaml: 4.1.1
+-    transitivePeerDependencies:
+-      - electron-builder-squirrel-windows
+-      - supports-color
+-
+   docx-preview@0.4.0:
+     dependencies:
+       jszip: 3.10.1
+@@ -20048,45 +20095,6 @@
+     dependencies:
+       jake: 10.9.4
+ 
+-  electron-builder-squirrel-windows@26.17.0(dmg-builder@26.17.0):
+-    dependencies:
+-      app-builder-lib: 26.17.0(dmg-builder@26.17.0)(electron-builder-squirrel-windows@26.17.0)
+-      builder-util: 26.16.0
+-      electron-winstaller: 5.4.0
+-    transitivePeerDependencies:
+-      - dmg-builder
+-      - supports-color
+-
+-  electron-builder@26.17.0(electron-builder-squirrel-windows@26.17.0):
+-    dependencies:
+-      app-builder-lib: 26.17.0(dmg-builder@26.17.0)(electron-builder-squirrel-windows@26.17.0)
+-      builder-util: 26.16.0
+-      builder-util-runtime: 9.7.0
+-      chalk: 4.1.2
+-      ci-info: 4.4.0
+-      dmg-builder: 26.17.0(electron-builder-squirrel-windows@26.17.0)
+-      fs-extra: 10.1.0
+-      lazy-val: 1.0.5
+-      simple-update-notifier: 2.0.0
+-      yargs: 17.7.2
+-    transitivePeerDependencies:
+-      - electron-builder-squirrel-windows
+-      - supports-color
+-
+-  electron-publish@26.16.0:
+-    dependencies:
+-      '@types/fs-extra': 9.0.13
+-      aws4: 1.13.2
+-      builder-util: 26.16.0
+-      builder-util-runtime: 9.7.0
+-      chalk: 4.1.2
+-      form-data: 4.0.5
+-      fs-extra: 10.1.0
+-      lazy-val: 1.0.5
+-      mime: 2.6.0
+-    transitivePeerDependencies:
+-      - supports-color
+-
+   electron-to-chromium@1.5.452: {}
+ 
+   electron-updater@6.8.10:
+@@ -20102,19 +20110,7 @@
+     transitivePeerDependencies:
+       - supports-color
+ 
+-  electron-winstaller@5.4.0:
+-    dependencies:
+-      '@electron/asar': 3.4.1
+-      debug: 4.4.3(supports-color@8.1.1)
+-      fs-extra: 7.0.1
+-      lodash: 4.18.1
+-      temp: 0.9.4
+-    optionalDependencies:
+-      '@electron/windows-sign': 1.2.2
+-    transitivePeerDependencies:
+-      - supports-color
+-
+-  electron@44.7.0:
++  electron@43.7.7:
+     dependencies:
+       '@electron-internal/extract-zip': 1.0.5
+       '@electron/get': 5.1.0
+@@ -24027,10 +24023,10 @@
+     dependencies:
+       react: 19.2.7
+ 
+-  react-grab@0.2.0(react@19.2.7):
++  react-grab@0.1.37(react@19.2.7):
+     dependencies:
+-      '@react-grab/cli': 0.2.0
+-      bippy: 0.6.1(react@19.2.7)
++      '@react-grab/cli': 0.1.37
++      bippy: 0.5.43(react@19.2.7)
+     optionalDependencies:
+       react: 19.2.7
+ 
+@@ -24117,7 +24113,7 @@
+       react: 19.2.7
+       react-doctor: 0.9.23(@opentelemetry/core@2.12.0(@opentelemetry/api@1.9.1))(eslint@10.13.0(jiti@2.7.0))(react@19.2.7)
+       react-dom: 19.2.7(react@19.2.7)
+-      react-grab: 0.2.0(react@19.2.7)
++      react-grab: 0.1.37(react@19.2.7)
+     optionalDependencies:
+       esbuild: 0.25.12
+       unplugin: 3.4.0(esbuild@0.25.12)(rollup@4.60.1)(vite@8.0.8(@types/node@25.6.0)(esbuild@0.25.12)(jiti@2.7.0)(tsx@4.21.0)(yaml@2.9.0))
+@@ -26112,7 +26108,7 @@
+     dependencies:
+       defaults: 1.0.4
+ 
+-  wdio-electron-service@9.2.1(patch_hash=52481dae5e76772fcb8c2a9ff42feb3d0e1478e28815a4b975c81b9287e3385f)(electron@44.7.0)(expect-webdriverio@5.6.5)(webdriverio@9.27.0(puppeteer-core@22.15.0)):
++  wdio-electron-service@9.2.1(patch_hash=52481dae5e76772fcb8c2a9ff42feb3d0e1478e28815a4b975c81b9287e3385f)(electron@43.7.7)(expect-webdriverio@5.6.5)(webdriverio@9.27.0(puppeteer-core@22.15.0)):
+     dependencies:
+       '@babel/parser': 7.29.2
+       '@electron/fuses': 2.1.1
+@@ -26133,7 +26129,7 @@
+       tinyspy: 4.0.4
+       webdriverio: 9.27.0(puppeteer-core@22.15.0)
+     optionalDependencies:
+-      electron: 44.7.0
++      electron: 43.7.7
+     transitivePeerDependencies:
+       - bare-abort-controller
+       - bare-buffer
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -14,6 +14,7 @@
+     - current
+     - x64
+     - arm64
++    - loong64
+   libc:
+     - current
+     - glibc
+@@ -30,3 +31,10 @@
+   protobufjs: true
+   ssh2: true
+   unsafe-pointer: true
++  # loong64: 上游没有预编译产物，允许从源码构建
++  "@napi-rs/canvas": true
++  "@napi-rs/keyring": true
++  "@tailwindcss/oxide": true
++  "@mbears/opentui-core": true
++  lightningcss: true
++  sharp: true
+--- a/scripts/native-search-tools-config.mjs
++++ b/scripts/native-search-tools-config.mjs
+@@ -242,6 +242,9 @@
+     case "arm64":
+     case "aarch64":
+       return "arm64";
++    case "loong64":
++    case "loongarch64":
++      return "loong64";
+     default:
+       throw new Error(`unsupported native search architecture ${rawArch}`);
+   }
+--- a/scripts/stage-credential-keyring.mjs
++++ b/scripts/stage-credential-keyring.mjs
+@@ -3,7 +3,7 @@
+ import { dirname, resolve, sep } from "node:path";
+ 
+ export function keyringPlatformPackage(platformKey) {
+-  const match = /^(darwin|linux|win32)-(x64|arm64)$/.exec(platformKey);
++  const match = /^(darwin|linux|win32)-(x64|arm64|loong64)$/.exec(platformKey);
+   if (!match) throw new Error(`Unsupported keyring platform: ${platformKey}`);
+   return `@napi-rs/keyring-${platformKey}${match[1] === "linux" ? "-gnu" : match[1] === "win32" ? "-msvc" : ""}`;
+ }
+@@ -12,6 +12,18 @@
+   const require = createRequire(resolve(sourceRoot, "package.json"));
+   const nativeName = keyringPlatformPackage(platformKey);
+   for (const name of ["@napi-rs/keyring", nativeName]) {
++    // loong64: @napi-rs/keyring-linux-loong64-gnu 无上游/社区预编译包。
++    // 运行时 systemCredentialCipher 对 import("@napi-rs/keyring") 失败已有 catch +
++    // unavailable() 降级（回退文件凭据），这里跳过原生包 stage 与该降级口径一致；
++    // 其余平台维持原严格行为（缺包即失败，防止漏带原生模块的包流出）。
++    if (name === nativeName && platformKey.endsWith("loong64")) {
++      try {
++        require.resolve(`${name}/package.json`);
++      } catch {
++        console.warn(`[stage-credential-keyring] ${name} 不可用，loong64 跳过原生 keyring（运行时回退文件凭据）`);
++        continue;
++      }
++    }
+     const source = dirname(require.resolve(`${name}/package.json`));
+     const target = resolve(targetRoot, "node_modules", name);
+     if (name === nativeName) {

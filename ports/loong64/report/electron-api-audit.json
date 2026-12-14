@@ -1,0 +1,31 @@
+{
+  "generatedAt": "2026-12-14T11:26:43.234Z",
+  "electronTypings": "43.7.7",
+  "scannedFiles": 8675,
+  "distinctElectronImports": 57,
+  "importSites": 360,
+  "missing": [],
+  "typeOnlyImports": [
+    "AboutPanelOptionsOptions",
+    "BrowserWindowConstructorOptions",
+    "ContextMenuParams",
+    "Display",
+    "Event",
+    "Input",
+    "IpcMain",
+    "IpcMainEvent",
+    "IpcMainInvokeEvent",
+    "IpcRenderer",
+    "MenuItemConstructorOptions",
+    "MessageBoxOptions",
+    "MessageBoxReturnValue",
+    "OnBeforeRequestListenerDetails",
+    "Point",
+    "ProcessMetric",
+    "ProxyConfig",
+    "Rectangle",
+    "Streams",
+    "WebPreferences",
+    "WindowOpenHandlerResponse"
+  ]
+}
